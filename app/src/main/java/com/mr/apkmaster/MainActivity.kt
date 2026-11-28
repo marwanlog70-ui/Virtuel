@@ -24,7 +24,7 @@ data class ScanReport(
     val fileName: String, val sizeBytes: Long, val sha256: String,
     val packageName: String, val versionName: String, val entryCount: Int,
     val dexFiles: List<String>, val nativeLibraries: List<String>,
-    val indicators: List<String>, val notes: List<String>
+    val indicators: List<String>, val cryptoFindings: List<String>, val notes: List<String>
 ) {
     fun json(): String = JSONObject().apply {
         put("tool", "MR APK MASTER")
@@ -32,7 +32,7 @@ data class ScanReport(
         put("packageName", packageName); put("versionName", versionName)
         put("zipEntries", entryCount); put("dexFiles", JSONArray(dexFiles))
         put("nativeLibraries", JSONArray(nativeLibraries))
-        put("possibleIndicators", JSONArray(indicators)); put("notes", JSONArray(notes))
+        put("possibleIndicators", JSONArray(indicators)); put("cryptoFindings", JSONArray(cryptoFindings)); put("notes", JSONArray(notes))
         put("rootEnvironment", "PRoot-style user-space isolation is not installed by this starter build")
     }.toString(2)
 }
@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         content.addView(label("MR APK MASTER", 28, Color.rgb(29,185,84), true))
-        content.addView(label("ONE-TAP APK SECURITY ANALYSIS", 13, Color.LTGRAY, true))
+        content.addView(label("V2 • CRYPTO & APK STATIC ANALYSIS", 13, Color.LTGRAY, true))
         content.addView(label("Virtual Root Lab • Local static inspection", 14, Color.WHITE, false))
         content.addView(spacer(22))
 
@@ -148,6 +148,9 @@ class MainActivity : ComponentActivity() {
         val dex = mutableListOf<String>()
         val libs = mutableListOf<String>()
         val flags = linkedSetOf<String>()
+        val crypto = linkedSetOf<String>()
+        var hexCandidates = 0
+        var base64Candidates = 0
         var count = 0
         val hexSecret = Regex("(?i)(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
         val b64Secret = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43,44}={0,2}(?![A-Za-z0-9+/])")
@@ -164,20 +167,43 @@ class MainActivity : ComponentActivity() {
                 if (!eligible || entry.size <= 0 || entry.size > 6L * 1024 * 1024) continue
                 val bytes = zip.getInputStream(entry).use { it.readBytes() }
                 val text = bytes.toString(Charsets.ISO_8859_1)
-                if (text.contains("AES/GCM") || text.contains("AES/CBC") || text.contains("javax/crypto/Cipher"))
-                    flags.add("Cryptography API reference in ${entry.name}")
-                if (text.contains("SecretKeySpec") || text.contains("SecretKeyFactory"))
-                    flags.add("Key construction API reference in ${entry.name}")
-                if (hexSecret.containsMatchIn(text)) flags.add("Possible hex key-like value in ${entry.name}")
-                if (b64Secret.containsMatchIn(text)) flags.add("Possible Base64 secret-like value in ${entry.name}")
-                if (text.contains("BEGIN PRIVATE KEY")) flags.add("Private key PEM marker in ${entry.name}")
+                fun hit(pattern: String): Boolean = Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text)
+                val algorithms = listOf("AES/GCM", "AES/CBC", "AES/CTR", "AES/ECB", "ChaCha20-Poly1305", "DESede", "RSA/ECB", "HmacSHA256", "HmacSHA1")
+                algorithms.filter { text.contains(it, ignoreCase = true) }.forEach {
+                    crypto.add("Algorithm reference: $it (${entry.name})")
+                }
+                val apiMarkers = listOf(
+                    "javax/crypto/Cipher" to "Cipher API", "SecretKeySpec" to "SecretKeySpec key constructor",
+                    "SecretKeyFactory" to "SecretKeyFactory", "PBKDF2WithHmacSHA" to "PBKDF2 key derivation",
+                    "KeyGenParameterSpec" to "Android Keystore key generation", "AndroidKeyStore" to "Android Keystore provider",
+                    "KeyStore" to "Keystore API", "IvParameterSpec" to "IV parameter API",
+                    "GCMParameterSpec" to "GCM nonce/tag API", "SecureRandom" to "Secure random generator",
+                    "MessageDigest" to "Digest API", "Mac.getInstance" to "HMAC API",
+                    "Base64.decode" to "Base64 decoding", "Base64\$Decoder" to "Java Base64 decoder"
+                )
+                apiMarkers.filter { text.contains(it.first, ignoreCase = true) }.forEach {
+                    crypto.add("${it.second} reference (${entry.name})")
+                }
+                if (hit("AES/GCM|AES/CBC|AES/CTR|AES/ECB|javax/crypto/Cipher"))
+                    flags.add("Cryptography implementation reference in ${entry.name}")
+                if (hit("SecretKeySpec|SecretKeyFactory|KeyGenParameterSpec"))
+                    flags.add("Key creation or access API reference in ${entry.name}")
+                val hexCount = hexSecret.findAll(text).take(1000).count()
+                val b64Count = b64Secret.findAll(text).take(1000).count()
+                hexCandidates += hexCount
+                base64Candidates += b64Count
+                if (hexCount > 0) flags.add("$hexCount hex-shaped candidate(s) in ${entry.name}; values withheld")
+                if (b64Count > 0) flags.add("$b64Count Base64-shaped candidate(s) in ${entry.name}; values withheld")
+                if (text.contains("BEGIN PRIVATE KEY")) flags.add("Private key PEM marker in ${entry.name}; key material withheld")
             }
         }
         val info = packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
         val report = ScanReport(
             chosenName, tmp.length(), sha, info?.packageName ?: "Unknown",
-            info?.versionName ?: "Unknown", count, dex, libs, flags.toList(),
+            info?.versionName ?: "Unknown", count, dex, libs, flags.toList(), crypto.toList(),
             listOf(
+                "Static scan found $hexCandidates hex-shaped and $base64Candidates Base64-shaped candidates; raw candidate values are not exported.",
+                "API references indicate code presence, not proof that the algorithm or key is used on an executed path.",
                 "Heuristic matches are not proof that a usable AES key was found.",
                 "Runtime-derived, server-held, Keystore-protected, encrypted or obfuscated keys may not be visible statically.",
                 "No third-party app is modified; no premium checks are bypassed.",
@@ -200,6 +226,9 @@ class MainActivity : ComponentActivity() {
         r.dexFiles.forEach { appendLine(" • $it") }
         appendLine("\nNATIVE LIBRARIES")
         r.nativeLibraries.forEach { appendLine(" • $it") }
+        appendLine("\nCRYPTOGRAPHY / KEY-SOURCE REFERENCES")
+        if (r.cryptoFindings.isEmpty()) appendLine("No recognizable crypto API references found.")
+        r.cryptoFindings.forEach { appendLine(" • $it") }
         appendLine("\nPOSSIBLE INDICATORS")
         if (r.indicators.isEmpty()) appendLine("No obvious indicators detected.")
         r.indicators.forEach { appendLine(" • $it") }
