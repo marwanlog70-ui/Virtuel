@@ -1,0 +1,221 @@
+package com.mr.apkmaster
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.zip.ZipFile
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class ScanReport(
+    val fileName: String, val sizeBytes: Long, val sha256: String,
+    val packageName: String, val versionName: String, val entryCount: Int,
+    val dexFiles: List<String>, val nativeLibraries: List<String>,
+    val indicators: List<String>, val notes: List<String>
+) {
+    fun json(): String = JSONObject().apply {
+        put("tool", "MR APK MASTER")
+        put("fileName", fileName); put("sizeBytes", sizeBytes); put("sha256", sha256)
+        put("packageName", packageName); put("versionName", versionName)
+        put("zipEntries", entryCount); put("dexFiles", JSONArray(dexFiles))
+        put("nativeLibraries", JSONArray(nativeLibraries))
+        put("possibleIndicators", JSONArray(indicators)); put("notes", JSONArray(notes))
+        put("rootEnvironment", "PRoot-style user-space isolation is not installed by this starter build")
+    }.toString(2)
+}
+
+class MainActivity : Activity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private var chosen: Uri? = null
+    private var chosenName = "No APK selected"
+    private lateinit var output: TextView
+    private lateinit var scanButton: Button
+    private var lastReport: ScanReport? = null
+
+    private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            chosen = uri
+            chosenName = displayName(uri) ?: "selected.apk"
+            output.text = "Selected: $chosenName\nPress START SCAN."
+            lastReport = null
+            scanButton.isEnabled = true
+        }
+    }
+
+    private val reportSaver = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val report = lastReport ?: return@registerForActivityResult
+        if (uri != null) {
+            contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(report.json()) }
+            Toast.makeText(this, "JSON report saved", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22, 28, 22, 24)
+            setBackgroundColor(Color.rgb(11, 15, 20))
+        }
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(content)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        content.addView(label("MR APK MASTER", 28, Color.rgb(29,185,84), true))
+        content.addView(label("ONE-TAP APK SECURITY ANALYSIS", 13, Color.LTGRAY, true))
+        content.addView(label("Virtual Root Lab • Local static inspection", 14, Color.WHITE, false))
+        content.addView(spacer(22))
+
+        val pick = Button(this).apply {
+            text = "CHOOSE APK"
+            setOnClickListener { picker.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream")) }
+        }
+        content.addView(pick)
+        scanButton = Button(this).apply {
+            text = "START SCAN"
+            isEnabled = false
+            setOnClickListener { startScan() }
+        }
+        content.addView(scanButton)
+        val export = Button(this).apply {
+            text = "EXPORT JSON REPORT"
+            isEnabled = false
+            setOnClickListener { reportSaver.launch("MR-APK-MASTER-report.json") }
+        }
+        content.addView(export)
+        output = label("No APK selected", 14, Color.WHITE, false)
+        content.addView(spacer(12))
+        content.addView(output)
+        content.addView(spacer(20))
+        content.addView(label(
+            "IMPORTANT\nThis build does not grant Android root. The included Virtual Root Lab is an app-private workspace concept; real PRoot requires a compatible PRoot executable and a Linux root filesystem. The analyzer works without root and does not access other apps' private data.",
+            13, Color.LTGRAY, false
+        ))
+        setContentView(root)
+        exportButton = export
+    }
+
+    private lateinit var exportButton: Button
+
+    private fun startScan() {
+        val uri = chosen ?: return
+        scanButton.isEnabled = false
+        exportButton.isEnabled = false
+        output.text = "Scanning $chosenName ...\nAnalysis runs locally."
+        worker.execute {
+            try {
+                val report = analyze(uri)
+                runOnUiThread {
+                    lastReport = report
+                    output.text = render(report)
+                    scanButton.isEnabled = true
+                    exportButton.isEnabled = true
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    output.text = "Scan failed: ${e.message ?: "unknown error"}"
+                    scanButton.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun analyze(uri: Uri): ScanReport {
+        val tmp = File(cacheDir, "input-${System.currentTimeMillis()}.apk")
+        contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            ?: error("Unable to read selected file")
+        val digest = MessageDigest.getInstance("SHA-256")
+        tmp.inputStream().buffered().use { stream ->
+            val buf = ByteArray(8192)
+            while (true) { val n = stream.read(buf); if (n < 0) break; digest.update(buf, 0, n) }
+        }
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        val archive = ZipFile(tmp)
+        val dex = mutableListOf<String>()
+        val libs = mutableListOf<String>()
+        val flags = linkedSetOf<String>()
+        var count = 0
+        val hexSecret = Regex("(?i)(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
+        val b64Secret = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43,44}={0,2}(?![A-Za-z0-9+/])")
+        archive.use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement(); count++
+                if (entry.isDirectory) continue
+                if (entry.name.matches(Regex("classes(?:[0-9]+)?\\.dex"))) dex.add(entry.name)
+                if (entry.name.startsWith("lib/") && entry.name.endsWith(".so")) libs.add(entry.name)
+                val eligible = entry.name.endsWith(".xml") || entry.name.endsWith(".json") ||
+                    entry.name.endsWith(".txt") || entry.name.endsWith(".properties") ||
+                    entry.name.endsWith(".dex") || entry.name.endsWith(".so")
+                if (!eligible || entry.size <= 0 || entry.size > 6L * 1024 * 1024) continue
+                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                val text = bytes.toString(Charsets.ISO_8859_1)
+                if (text.contains("AES/GCM") || text.contains("AES/CBC") || text.contains("javax/crypto/Cipher"))
+                    flags.add("Cryptography API reference in ${entry.name}")
+                if (text.contains("SecretKeySpec") || text.contains("SecretKeyFactory"))
+                    flags.add("Key construction API reference in ${entry.name}")
+                if (hexSecret.containsMatchIn(text)) flags.add("Possible hex key-like value in ${entry.name}")
+                if (b64Secret.containsMatchIn(text)) flags.add("Possible Base64 secret-like value in ${entry.name}")
+                if (text.contains("BEGIN PRIVATE KEY")) flags.add("Private key PEM marker in ${entry.name}")
+            }
+        }
+        val info = packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
+        val report = ScanReport(
+            chosenName, tmp.length(), sha, info?.packageName ?: "Unknown",
+            info?.versionName ?: "Unknown", count, dex, libs, flags.toList(),
+            listOf(
+                "Heuristic matches are not proof that a usable AES key was found.",
+                "Runtime-derived, server-held, Keystore-protected, encrypted or obfuscated keys may not be visible statically.",
+                "No third-party app is modified; no premium checks are bypassed.",
+                "Root privileges are not created by this application."
+            )
+        )
+        tmp.delete()
+        return report
+    }
+
+    private fun render(r: ScanReport): String = buildString {
+        appendLine("SCAN COMPLETE")
+        appendLine("File: ${r.fileName}")
+        appendLine("Size: ${r.sizeBytes} bytes")
+        appendLine("SHA-256: ${r.sha256}")
+        appendLine("Package: ${r.packageName}")
+        appendLine("Version: ${r.versionName}")
+        appendLine("ZIP entries: ${r.entryCount}")
+        appendLine("\nDEX FILES")
+        r.dexFiles.forEach { appendLine(" • $it") }
+        appendLine("\nNATIVE LIBRARIES")
+        r.nativeLibraries.forEach { appendLine(" • $it") }
+        appendLine("\nPOSSIBLE INDICATORS")
+        if (r.indicators.isEmpty()) appendLine("No obvious indicators detected.")
+        r.indicators.forEach { appendLine(" • $it") }
+        appendLine("\nLIMITATIONS")
+        r.notes.forEach { appendLine(" • $it") }
+    }
+
+    private fun displayName(uri: Uri): String? =
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    private fun label(text: String, size: Int, color: Int, bold: Boolean) = TextView(this).apply {
+        this.text = text; textSize = size.toFloat(); setTextColor(color)
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(0, 8, 0, 8)
+    }
+    private fun spacer(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, h) }
+}
