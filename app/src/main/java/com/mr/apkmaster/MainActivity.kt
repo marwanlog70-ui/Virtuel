@@ -1,6 +1,6 @@
 package com.mr.apkmaster
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -37,7 +37,7 @@ data class ScanReport(
     }.toString(2)
 }
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var chosen: Uri? = null
     private var chosenName = "No APK selected"
