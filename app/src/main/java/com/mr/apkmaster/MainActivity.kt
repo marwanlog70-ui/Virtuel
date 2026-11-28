@@ -24,7 +24,8 @@ data class ScanReport(
     val fileName: String, val sizeBytes: Long, val sha256: String,
     val packageName: String, val versionName: String, val entryCount: Int,
     val dexFiles: List<String>, val nativeLibraries: List<String>,
-    val indicators: List<String>, val cryptoFindings: List<String>, val notes: List<String>
+    val indicators: List<String>, val cryptoFindings: List<String>,
+    val keyAnalysis: List<String>, val notes: List<String>
 ) {
     fun json(): String = JSONObject().apply {
         put("tool", "MR APK MASTER")
@@ -32,7 +33,8 @@ data class ScanReport(
         put("packageName", packageName); put("versionName", versionName)
         put("zipEntries", entryCount); put("dexFiles", JSONArray(dexFiles))
         put("nativeLibraries", JSONArray(nativeLibraries))
-        put("possibleIndicators", JSONArray(indicators)); put("cryptoFindings", JSONArray(cryptoFindings)); put("notes", JSONArray(notes))
+        put("possibleIndicators", JSONArray(indicators)); put("cryptoFindings", JSONArray(cryptoFindings))
+        put("keyCandidateAnalysis", JSONArray(keyAnalysis)); put("notes", JSONArray(notes))
         put("rootEnvironment", "PRoot-style user-space isolation is not installed by this starter build")
     }.toString(2)
 }
@@ -76,7 +78,7 @@ class MainActivity : ComponentActivity() {
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         content.addView(label("MR APK MASTER", 28, Color.rgb(29,185,84), true))
-        content.addView(label("V2 • CRYPTO & APK STATIC ANALYSIS", 13, Color.LTGRAY, true))
+        content.addView(label("V2.1 • DEEPER APK & KEY-SOURCE TRIAGE", 13, Color.LTGRAY, true))
         content.addView(label("Virtual Root Lab • Local static inspection", 14, Color.WHITE, false))
         content.addView(spacer(22))
 
@@ -149,11 +151,15 @@ class MainActivity : ComponentActivity() {
         val libs = mutableListOf<String>()
         val flags = linkedSetOf<String>()
         val crypto = linkedSetOf<String>()
+        val keyAnalysis = linkedSetOf<String>()
         var hexCandidates = 0
         var base64Candidates = 0
+        var contextMatchedCandidates = 0
         var count = 0
-        val hexSecret = Regex("(?i)(?<![0-9a-f])[0-9a-f]{32}(?:[0-9a-f]{32})?(?![0-9a-f])")
-        val b64Secret = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43,44}={0,2}(?![A-Za-z0-9+/])")
+        // Candidate patterns are indicators only; the raw values are deliberately never exported.
+        val hexSecret = Regex("(?i)(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{48}|[0-9a-f]{64})(?![0-9a-f])")
+        val b64Secret = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,128}={0,2}(?![A-Za-z0-9+/])")
+        val keyContext = Regex("(?i)(key|secret|aes|cipher|decrypt|encrypt|iv|nonce|salt|seed|hmac|crypto|keystore)")
         archive.use { zip ->
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
@@ -161,11 +167,30 @@ class MainActivity : ComponentActivity() {
                 if (entry.isDirectory) continue
                 if (entry.name.matches(Regex("classes(?:[0-9]+)?\\.dex"))) dex.add(entry.name)
                 if (entry.name.startsWith("lib/") && entry.name.endsWith(".so")) libs.add(entry.name)
-                val eligible = entry.name.endsWith(".xml") || entry.name.endsWith(".json") ||
-                    entry.name.endsWith(".txt") || entry.name.endsWith(".properties") ||
-                    entry.name.endsWith(".dex") || entry.name.endsWith(".so")
-                if (!eligible || entry.size <= 0 || entry.size > 6L * 1024 * 1024) continue
-                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                val lowerName = entry.name.lowercase()
+                val eligible = lowerName.endsWith(".xml") || lowerName.endsWith(".json") ||
+                    lowerName.endsWith(".txt") || lowerName.endsWith(".properties") ||
+                    lowerName.endsWith(".dex") || lowerName.endsWith(".so") ||
+                    lowerName.startsWith("assets/")
+                // DEX and native libraries can be larger than 6 MiB. Bound reads to avoid ZIP bombs.
+                val maxEntryBytes = 32L * 1024 * 1024
+                if (!eligible || entry.size <= 0 || entry.size > maxEntryBytes) {
+                    if (eligible && entry.size > maxEntryBytes) keyAnalysis.add("Skipped oversized entry ${entry.name} (${entry.size} bytes; limit ${maxEntryBytes} bytes)")
+                    continue
+                }
+                val bytes = zip.getInputStream(entry).use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxEntryBytes) error("Entry exceeds safe scan limit: ${entry.name}")
+                        out.write(buffer, 0, n)
+                    }
+                    out.toByteArray()
+                }
                 val text = bytes.toString(Charsets.ISO_8859_1)
                 fun hit(pattern: String): Boolean = Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text)
                 val algorithms = listOf("AES/GCM", "AES/CBC", "AES/CTR", "AES/ECB", "ChaCha20-Poly1305", "DESede", "RSA/ECB", "HmacSHA256", "HmacSHA1")
@@ -188,21 +213,32 @@ class MainActivity : ComponentActivity() {
                     flags.add("Cryptography implementation reference in ${entry.name}")
                 if (hit("SecretKeySpec|SecretKeyFactory|KeyGenParameterSpec"))
                     flags.add("Key creation or access API reference in ${entry.name}")
-                val hexCount = hexSecret.findAll(text).take(1000).count()
-                val b64Count = b64Secret.findAll(text).take(1000).count()
+                val hexMatches = hexSecret.findAll(text).take(2000).toList()
+                val b64Matches = b64Secret.findAll(text).take(2000).toList()
+                val hexCount = hexMatches.size
+                val b64Count = b64Matches.size
                 hexCandidates += hexCount
                 base64Candidates += b64Count
+                val contextual = (hexMatches.map { it.range } + b64Matches.map { it.range }).count { range ->
+                    val start = (range.first - 160).coerceAtLeast(0)
+                    val end = (range.last + 161).coerceAtMost(text.length)
+                    keyContext.containsMatchIn(text.substring(start, end))
+                }
+                contextMatchedCandidates += contextual
                 if (hexCount > 0) flags.add("$hexCount hex-shaped candidate(s) in ${entry.name}; values withheld")
                 if (b64Count > 0) flags.add("$b64Count Base64-shaped candidate(s) in ${entry.name}; values withheld")
+                if (contextual > 0) keyAnalysis.add("$contextual candidate(s) near crypto/key-related identifiers in ${entry.name}; context match is not proof of key usage")
                 if (text.contains("BEGIN PRIVATE KEY")) flags.add("Private key PEM marker in ${entry.name}; key material withheld")
             }
         }
         val info = packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
         val report = ScanReport(
             chosenName, tmp.length(), sha, info?.packageName ?: "Unknown",
-            info?.versionName ?: "Unknown", count, dex, libs, flags.toList(), crypto.toList(),
+            info?.versionName ?: "Unknown", count, dex, libs, flags.toList(), crypto.toList(), keyAnalysis.toList(),
             listOf(
                 "Static scan found $hexCandidates hex-shaped and $base64Candidates Base64-shaped candidates; raw candidate values are not exported.",
+                "$contextMatchedCandidates candidate(s) were near key/crypto-related identifiers. Proximity is a weak signal, not proof that a value is a key.",
+                "DEX and native/resource entries up to 32 MiB are scanned; larger entries are skipped and listed in keyCandidateAnalysis.",
                 "API references indicate code presence, not proof that the algorithm or key is used on an executed path.",
                 "Heuristic matches are not proof that a usable AES key was found.",
                 "Runtime-derived, server-held, Keystore-protected, encrypted or obfuscated keys may not be visible statically.",
@@ -232,6 +268,9 @@ class MainActivity : ComponentActivity() {
         appendLine("\nPOSSIBLE INDICATORS")
         if (r.indicators.isEmpty()) appendLine("No obvious indicators detected.")
         r.indicators.forEach { appendLine(" • $it") }
+        appendLine("\nKEY CANDIDATE CONTEXT")
+        if (r.keyAnalysis.isEmpty()) appendLine("No contextual key-candidate signals found.")
+        r.keyAnalysis.forEach { appendLine(" • $it") }
         appendLine("\nLIMITATIONS")
         r.notes.forEach { appendLine(" • $it") }
     }

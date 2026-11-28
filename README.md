@@ -1,22 +1,27 @@
-# MR APK MASTER V2 — Static APK Analysis
+# MR APK MASTER V2.1 — APK Crypto Triage
 
-Android project for on-device static triage of APK files.
+Android project for local, permission-based static inspection of APK files.
 
-## V2 features
-- APK selection and local-only SHA-256 calculation.
+## V2.1 corrections and features
+- APK selection and local SHA-256 calculation.
 - Package/version metadata and ZIP entry inventory.
 - DEX and native `.so` library inventory.
-- Heuristic recognition of common crypto algorithms: AES modes, RSA, 3DES, ChaCha20-Poly1305 and HMAC.
-- References to crypto/key APIs including `Cipher`, `SecretKeySpec`, `SecretKeyFactory`, PBKDF2, Android Keystore, `SecureRandom`, IV/nonce parameter classes, digest and Base64 APIs.
-- Reports the archive entry containing a reference and exports findings as JSON.
-- Counts key-shaped Hex/Base64 candidates but intentionally withholds raw candidate values to avoid treating arbitrary strings as secrets.
+- Recognition of common crypto algorithm and API references.
+- Scans DEX/native/resource entries up to 32 MiB (the previous 6 MiB threshold could skip larger DEX or native files).
+- Adds contextual candidate triage: reports whether a Hex/Base64-shaped string occurs near key/crypto-related identifiers. Raw candidate values are not exported.
+- Reports oversized entries that were skipped rather than silently ignoring them.
+- JSON report export.
 - No network permission; analysis is performed locally on the selected file.
 
-## Important interpretation
-This is static string/reference scanning, not full DEX decompilation, control-flow analysis, dynamic instrumentation, or a guaranteed key extractor. A crypto API reference does not prove that the code path is used. It cannot reveal Keystore-protected, server-held, runtime-generated, encrypted or obfuscated key material. Findings must be verified by authorized deeper analysis. It does not modify APKs, bypass licensing/premium checks, or access another app's private data.
+## How to interpret key findings
+The analyzer distinguishes candidate strings from contextual signals. A string near words such as `key`, `AES`, `nonce`, or `cipher` is still only a heuristic match. It is **not** proof that the value is a cryptographic key, that it reaches a cipher operation, or that it can decrypt the selected configuration.
+
+A confirmed key requires authorized data-flow/runtime evidence and successful cryptographic validation with the correct algorithm, key length, IV/nonce, AAD/padding, and ciphertext. AES-GCM authentication must validate successfully. This build does not claim to perform full DEX decompilation, native decompilation, runtime instrumentation, or automatic key extraction.
+
+Keystore-protected, server-held, runtime-generated, encrypted, or obfuscated key material may not be statically recoverable. The app does not access another app's private data, bypass premium/licensing checks, or create Android root.
 
 ## Virtual Root status
-This build does not provide Android root or a PRoot runtime. A genuine user-space PRoot lab would require a compatible executable and Linux root filesystem, neither bundled here.
+This build does not provide Android root or a PRoot runtime. A genuine user-space PRoot lab requires a compatible executable and Linux root filesystem, neither bundled here.
 
 ## Build on GitHub
 Push the project to `main` and use **Actions → Android CI**. Download the `MR-APK-MASTER-debug` artifact from a successful run.
@@ -28,4 +33,4 @@ gradle assembleDebug
 ```
 
 Package: `com.mr.apkmaster`  
-Version: `2.0.0`
+Version: `2.1.0`
