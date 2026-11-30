@@ -34,3 +34,10 @@ gradle assembleDebug
 
 Package: `com.mr.apkmaster`  
 Version: `2.1.0`
+
+
+## V2.2 stability fix
+- APK DEX and native entries are scanned in 64 KiB chunks instead of loading entire entries into memory.
+- Per-entry scan limit remains 32 MiB to protect against oversized ZIP entries.
+- This reduces memory pressure that can cause Android to terminate this app or background processes.
+- The analyzer does not contain code to force-stop other installed apps.

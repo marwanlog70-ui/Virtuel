@@ -14,6 +14,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.zip.ZipFile
@@ -38,6 +39,15 @@ data class ScanReport(
         put("rootEnvironment", "PRoot-style user-space isolation is not installed by this starter build")
     }.toString(2)
 }
+
+
+private data class EntryScanResult(
+    val oversized: Boolean, val bytesRead: Long,
+    val algorithms: Set<String>, val apiFindings: Set<String>,
+    val hasCrypto: Boolean, val hasKeyApi: Boolean,
+    val hexCount: Int, val base64Count: Int, val contextualCount: Int,
+    val hasPrivateKey: Boolean
+)
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -78,7 +88,7 @@ class MainActivity : ComponentActivity() {
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         content.addView(label("MR APK MASTER", 28, Color.rgb(29,185,84), true))
-        content.addView(label("V2.1 • DEEPER APK & KEY-SOURCE TRIAGE", 13, Color.LTGRAY, true))
+        content.addView(label("V2.2 • LOW-MEMORY APK & KEY-SOURCE SCAN", 13, Color.LTGRAY, true))
         content.addView(label("Virtual Root Lab • Local static inspection", 14, Color.WHITE, false))
         content.addView(spacer(22))
 
@@ -178,57 +188,22 @@ class MainActivity : ComponentActivity() {
                     if (eligible && entry.size > maxEntryBytes) keyAnalysis.add("Skipped oversized entry ${entry.name} (${entry.size} bytes; limit ${maxEntryBytes} bytes)")
                     continue
                 }
-                val bytes = zip.getInputStream(entry).use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buffer = ByteArray(8192)
-                    var total = 0L
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        total += n
-                        if (total > maxEntryBytes) error("Entry exceeds safe scan limit: ${entry.name}")
-                        out.write(buffer, 0, n)
-                    }
-                    out.toByteArray()
+                val scan = zip.getInputStream(entry).use { input -> scanEntry(input, maxEntryBytes) }
+                if (scan.oversized) {
+                    keyAnalysis.add("Stopped scanning oversized entry ${entry.name} after ${scan.bytesRead} bytes (limit ${maxEntryBytes} bytes)")
+                    continue
                 }
-                val text = bytes.toString(Charsets.ISO_8859_1)
-                fun hit(pattern: String): Boolean = Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text)
-                val algorithms = listOf("AES/GCM", "AES/CBC", "AES/CTR", "AES/ECB", "ChaCha20-Poly1305", "DESede", "RSA/ECB", "HmacSHA256", "HmacSHA1")
-                algorithms.filter { text.contains(it, ignoreCase = true) }.forEach {
-                    crypto.add("Algorithm reference: $it (${entry.name})")
-                }
-                val apiMarkers = listOf(
-                    "javax/crypto/Cipher" to "Cipher API", "SecretKeySpec" to "SecretKeySpec key constructor",
-                    "SecretKeyFactory" to "SecretKeyFactory", "PBKDF2WithHmacSHA" to "PBKDF2 key derivation",
-                    "KeyGenParameterSpec" to "Android Keystore key generation", "AndroidKeyStore" to "Android Keystore provider",
-                    "KeyStore" to "Keystore API", "IvParameterSpec" to "IV parameter API",
-                    "GCMParameterSpec" to "GCM nonce/tag API", "SecureRandom" to "Secure random generator",
-                    "MessageDigest" to "Digest API", "Mac.getInstance" to "HMAC API",
-                    "Base64.decode" to "Base64 decoding", "Base64\$Decoder" to "Java Base64 decoder"
-                )
-                apiMarkers.filter { text.contains(it.first, ignoreCase = true) }.forEach {
-                    crypto.add("${it.second} reference (${entry.name})")
-                }
-                if (hit("AES/GCM|AES/CBC|AES/CTR|AES/ECB|javax/crypto/Cipher"))
-                    flags.add("Cryptography implementation reference in ${entry.name}")
-                if (hit("SecretKeySpec|SecretKeyFactory|KeyGenParameterSpec"))
-                    flags.add("Key creation or access API reference in ${entry.name}")
-                val hexMatches = hexSecret.findAll(text).take(2000).toList()
-                val b64Matches = b64Secret.findAll(text).take(2000).toList()
-                val hexCount = hexMatches.size
-                val b64Count = b64Matches.size
-                hexCandidates += hexCount
-                base64Candidates += b64Count
-                val contextual = (hexMatches.map { it.range } + b64Matches.map { it.range }).count { range ->
-                    val start = (range.first - 160).coerceAtLeast(0)
-                    val end = (range.last + 161).coerceAtMost(text.length)
-                    keyContext.containsMatchIn(text.substring(start, end))
-                }
-                contextMatchedCandidates += contextual
-                if (hexCount > 0) flags.add("$hexCount hex-shaped candidate(s) in ${entry.name}; values withheld")
-                if (b64Count > 0) flags.add("$b64Count Base64-shaped candidate(s) in ${entry.name}; values withheld")
-                if (contextual > 0) keyAnalysis.add("$contextual candidate(s) near crypto/key-related identifiers in ${entry.name}; context match is not proof of key usage")
-                if (text.contains("BEGIN PRIVATE KEY")) flags.add("Private key PEM marker in ${entry.name}; key material withheld")
+                scan.algorithms.forEach { crypto.add("Algorithm reference: $it (${entry.name})") }
+                scan.apiFindings.forEach { crypto.add("$it reference (${entry.name})") }
+                if (scan.hasCrypto) flags.add("Cryptography implementation reference in ${entry.name}")
+                if (scan.hasKeyApi) flags.add("Key creation or access API reference in ${entry.name}")
+                hexCandidates += scan.hexCount
+                base64Candidates += scan.base64Count
+                contextMatchedCandidates += scan.contextualCount
+                if (scan.hexCount > 0) flags.add("${scan.hexCount} hex-shaped candidate(s) in ${entry.name}; values withheld")
+                if (scan.base64Count > 0) flags.add("${scan.base64Count} Base64-shaped candidate(s) in ${entry.name}; values withheld")
+                if (scan.contextualCount > 0) keyAnalysis.add("${scan.contextualCount} candidate(s) near crypto/key-related identifiers in ${entry.name}; context match is not proof of key usage")
+                if (scan.hasPrivateKey) flags.add("Private key PEM marker in ${entry.name}; key material withheld")
             }
         }
         val info = packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
@@ -238,7 +213,7 @@ class MainActivity : ComponentActivity() {
             listOf(
                 "Static scan found $hexCandidates hex-shaped and $base64Candidates Base64-shaped candidates; raw candidate values are not exported.",
                 "$contextMatchedCandidates candidate(s) were near key/crypto-related identifiers. Proximity is a weak signal, not proof that a value is a key.",
-                "DEX and native/resource entries up to 32 MiB are scanned; larger entries are skipped and listed in keyCandidateAnalysis.",
+                "DEX and native/resource entries are scanned in 64 KiB chunks with bounded memory; entries above 32 MiB are stopped and listed in keyCandidateAnalysis.",
                 "API references indicate code presence, not proof that the algorithm or key is used on an executed path.",
                 "Heuristic matches are not proof that a usable AES key was found.",
                 "Runtime-derived, server-held, Keystore-protected, encrypted or obfuscated keys may not be visible statically.",
@@ -248,6 +223,67 @@ class MainActivity : ComponentActivity() {
         )
         tmp.delete()
         return report
+    }
+
+    // Stream ZIP entries in small chunks. Never load an entire DEX/SO entry into RAM.
+    private fun scanEntry(input: InputStream, maxBytes: Long): EntryScanResult {
+        val hex = Regex("(?i)(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{48}|[0-9a-f]{64})(?![0-9a-f])")
+        val b64 = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,128}={0,2}(?![A-Za-z0-9+/])")
+        val context = Regex("(?i)(key|secret|aes|cipher|decrypt|encrypt|iv|nonce|salt|seed|hmac|crypto|keystore)")
+        val algorithms = listOf("AES/GCM", "AES/CBC", "AES/CTR", "AES/ECB", "ChaCha20-Poly1305", "DESede", "RSA/ECB", "HmacSHA256", "HmacSHA1")
+        val apis = listOf(
+            "javax/crypto/Cipher" to "Cipher API", "SecretKeySpec" to "SecretKeySpec key constructor",
+            "SecretKeyFactory" to "SecretKeyFactory", "PBKDF2WithHmacSHA" to "PBKDF2 key derivation",
+            "KeyGenParameterSpec" to "Android Keystore key generation", "AndroidKeyStore" to "Android Keystore provider",
+            "KeyStore" to "Keystore API", "IvParameterSpec" to "IV parameter API",
+            "GCMParameterSpec" to "GCM nonce/tag API", "SecureRandom" to "Secure random generator",
+            "MessageDigest" to "Digest API", "Mac.getInstance" to "HMAC API",
+            "Base64.decode" to "Base64 decoding", "Base64\$Decoder" to "Java Base64 decoder"
+        )
+        val foundAlgorithms = linkedSetOf<String>()
+        val foundApis = linkedSetOf<String>()
+        var hasCrypto = false
+        var hasKeyApi = false
+        var hasPem = false
+        var hexCount = 0
+        var b64Count = 0
+        var contextual = 0
+        var total = 0L
+        var tail = ""
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return EntryScanResult(true, total, foundAlgorithms, foundApis, hasCrypto, hasKeyApi, hexCount, b64Count, contextual, hasPem)
+            val chunk = String(buffer, 0, n, Charsets.ISO_8859_1)
+            val combined = tail + chunk
+            val newStart = tail.length
+            fun contains(value: String): Boolean = combined.contains(value, ignoreCase = true)
+            algorithms.filterTo(foundAlgorithms) { contains(it) }
+            apis.filter { contains(it.first) }.forEach { foundApis.add(it.second) }
+            if (Regex("AES/GCM|AES/CBC|AES/CTR|AES/ECB|javax/crypto/Cipher", RegexOption.IGNORE_CASE).containsMatchIn(combined)) hasCrypto = true
+            if (Regex("SecretKeySpec|SecretKeyFactory|KeyGenParameterSpec", RegexOption.IGNORE_CASE).containsMatchIn(combined)) hasKeyApi = true
+            if (contains("BEGIN PRIVATE KEY")) hasPem = true
+            for (match in hex.findAll(combined)) {
+                if (match.range.last >= newStart) {
+                    hexCount++
+                    val a = (match.range.first - 160).coerceAtLeast(0)
+                    val b = (match.range.last + 161).coerceAtMost(combined.length)
+                    if (context.containsMatchIn(combined.substring(a, b))) contextual++
+                }
+            }
+            for (match in b64.findAll(combined)) {
+                if (match.range.last >= newStart) {
+                    b64Count++
+                    val a = (match.range.first - 160).coerceAtLeast(0)
+                    val b = (match.range.last + 161).coerceAtMost(combined.length)
+                    if (context.containsMatchIn(combined.substring(a, b))) contextual++
+                }
+            }
+            tail = combined.takeLast(256)
+        }
+        return EntryScanResult(false, total, foundAlgorithms, foundApis, hasCrypto, hasKeyApi, hexCount, b64Count, contextual, hasPem)
     }
 
     private fun render(r: ScanReport): String = buildString {
